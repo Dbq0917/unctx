@@ -131,4 +131,99 @@ describe("callAsync", () => {
       return context.use();
     });
   });
+
+  it("nested callAsync restores the outer context after the inner scope exits", async () => {
+    type RequestContext = { tenant: string; traceId: string };
+    const context = createContext<RequestContext>();
+    const events: string[] = [];
+
+    // Gate the inner scope so the outer reaches an await while the inner
+    // frame is still open: the two nested scopes overlap concurrently.
+    let releaseInner: () => void = () => {};
+    const innerGate = new Promise<void>((resolve) => {
+      releaseInner = resolve;
+    });
+
+    await context.callAsync(
+      { tenant: "tenant-outer", traceId: "trace-outer" },
+      async () => {
+        expect(context.use().tenant).toBe("tenant-outer");
+        events.push(`outer:enter:${context.use().traceId}`);
+
+        const inner = context.callAsync(
+          { tenant: "tenant-inner", traceId: "trace-inner" },
+          async () => {
+            events.push(`inner:enter:${context.use().traceId}`);
+            await innerGate;
+            events.push(`inner:resume:${context.tryUse()?.traceId}`);
+            return context.use();
+          },
+        );
+
+        // Outer checkpoint while the inner scope is still running.
+        await Promise.resolve();
+        events.push(`outer:mid:${context.tryUse()?.traceId}`);
+
+        releaseInner();
+        await inner;
+
+        // After the inner scope fully exits, the outer request context (and
+        // its trace id) must be back, including across another await.
+        events.push(`outer:after-inner:${context.tryUse()?.traceId}`);
+        await Promise.resolve();
+        events.push(`outer:final:${context.use().traceId}`);
+      },
+    );
+
+    expect(events).toEqual([
+      "outer:enter:trace-outer",
+      "inner:enter:trace-inner",
+      "outer:mid:trace-outer",
+      "inner:resume:trace-inner",
+      "outer:after-inner:trace-outer",
+      "outer:final:trace-outer",
+    ]);
+    expect(context.tryUse()).toBe(null);
+  });
+
+  it("nested callAsync throwing exits rolls back to the outer context", async () => {
+    type RequestContext = { tenant: string; traceId: string };
+    const context = createContext<RequestContext>();
+    const events: string[] = [];
+
+    await context.callAsync(
+      { tenant: "tenant-outer", traceId: "trace-outer" },
+      async () => {
+        await Promise.resolve();
+        events.push(`outer:before:${context.use().traceId}`);
+
+        try {
+          await context.callAsync(
+            { tenant: "tenant-inner", traceId: "trace-inner" },
+            async () => {
+              await Promise.resolve();
+              events.push(`inner:before-throw:${context.use().traceId}`);
+              throw new Error("inner boom");
+            },
+          );
+        } catch (error) {
+          events.push(`outer:caught:${(error as Error).message}`);
+        }
+
+        // The failed inner frame must be unwound and the outer frame restored.
+        events.push(`outer:after-throw:${context.tryUse()?.traceId}`);
+        await Promise.resolve();
+        events.push(`outer:final:${context.use().traceId}`);
+      },
+    );
+
+    expect(events).toEqual([
+      "outer:before:trace-outer",
+      "inner:before-throw:trace-inner",
+      "outer:caught:inner boom",
+      "outer:after-throw:trace-outer",
+      "outer:final:trace-outer",
+    ]);
+    expect(context.tryUse()).toBe(null);
+  });
 });

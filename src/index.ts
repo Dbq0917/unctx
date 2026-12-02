@@ -28,6 +28,17 @@ export interface UseContext<T> {
   callAsync: <R>(instance: T, callback: () => R | Promise<R>) => Promise<R>;
 }
 
+/**
+ * A single scope frame on the per-context frame stack.
+ *
+ * Every `call` / `callAsync` entry pushes a frame; leaving the scope pops it
+ * back to the previous frame. Async checkpoints recover the frame that owns
+ * the suspended continuation by its `instance`.
+ */
+export interface ContextFrame<T = any> {
+  instance: T;
+}
+
 type OnAsyncRestore = () => void;
 type OnAsyncLeave = () => void | OnAsyncRestore;
 
@@ -71,11 +82,52 @@ export function createContext<T = any>(
   opts: ContextOptions = {},
 ): UseContext<T> {
   let currentInstance: T | undefined;
-  let isSingleton = false;
+
+  // Stack of entered scope frames. It replaces the single current-instance
+  // slot of the fallback (non-`AsyncLocalStorage`) path: a nested inner scope
+  // pushes its own frame and popping it restores the outer frame instead of
+  // clearing the shared slot and stranding the outer scope.
+  const frames: ContextFrame<T>[] = [];
 
   const checkConflict = (instance: T | undefined) => {
-    if (currentInstance && currentInstance !== instance) {
+    const topFrame = frames[frames.length - 1];
+    const activeInstance = topFrame ? topFrame.instance : currentInstance;
+    if (activeInstance && activeInstance !== instance) {
       throw new Error("Context conflict");
+    }
+  };
+
+  const pushFrame = (instance: T): ContextFrame<T> => {
+    const frame: ContextFrame<T> = { instance };
+    frames.push(frame);
+    return frame;
+  };
+
+  const removeFrame = (frame: ContextFrame<T>): void => {
+    const index = frames.lastIndexOf(frame);
+    if (index !== -1) {
+      frames.splice(index, 1);
+    }
+  };
+
+  // Restore a frame after an `await` checkpoint. Nested/concurrent scopes may
+  // have moved the stack while the continuation was suspended, so the frame
+  // is located by its instance and brought back to the top. The canonical
+  // frame object is re-attached when it was detached at the synchronous yield.
+  const restoreFrame = (frame: ContextFrame<T>): void => {
+    const index = frames.indexOf(frame);
+    if (index === -1) {
+      for (let i = frames.length - 1; i >= 0; i--) {
+        if (frames[i]?.instance === frame.instance) {
+          frames.splice(i, 1);
+        }
+      }
+      frames.push(frame);
+      return;
+    }
+    if (index !== frames.length - 1) {
+      frames.splice(index, 1);
+      frames.push(frame);
     }
   };
 
@@ -113,7 +165,8 @@ export function createContext<T = any>(
         return _unwrapInstance(store);
       }
     }
-    return currentInstance;
+    const topFrame = frames[frames.length - 1];
+    return topFrame ? topFrame.instance : currentInstance;
   };
 
   return {
@@ -127,44 +180,49 @@ export function createContext<T = any>(
     tryUse: () => {
       return _getCurrentInstance() ?? null;
     },
+    // The singleton slot is managed exclusively by `set`/`unset` and is kept
+    // separate from the scoped frame stack so the singleton semantics are
+    // unchanged.
     set: (instance: T | undefined, replace?: boolean) => {
       if (!replace) {
         checkConflict(instance);
       }
       currentInstance = instance;
-      isSingleton = true;
     },
     unset: () => {
       currentInstance = undefined;
-      isSingleton = false;
     },
     call: (instance: T, callback) => {
       checkConflict(instance);
-      currentInstance = instance;
+      const frame = pushFrame(instance);
       try {
         return als ? als.run(_wrapInstance(instance), callback) : callback();
       } finally {
-        if (!isSingleton) {
-          currentInstance = undefined;
-        }
+        removeFrame(frame);
       }
     },
     async callAsync(instance: T, callback) {
-      currentInstance = instance;
+      const frame = pushFrame(instance);
       const onRestore: OnAsyncRestore = () => {
-        currentInstance = instance;
+        restoreFrame(frame);
       };
       const onLeave: OnAsyncLeave = () =>
-        currentInstance === instance ? onRestore : undefined;
+        frames[frames.length - 1]?.instance === instance
+          ? onRestore
+          : undefined;
       asyncHandlers.add(onLeave);
       try {
         const r = als ? als.run(_wrapInstance(instance), callback) : callback();
-        if (!isSingleton) {
-          currentInstance = undefined;
-        }
+        // The synchronous prefix has finished. Pop this frame so the previous
+        // (outer) frame becomes current again. With the transform installed,
+        // every `await` checkpoint re-activates this frame through `onRestore`;
+        // without the transform the context stays unavailable after the first
+        // `await`, so callers must still null-check via `tryUse`.
+        removeFrame(frame);
         return await r;
       } finally {
         asyncHandlers.delete(onLeave);
+        removeFrame(frame);
       }
     },
   };
