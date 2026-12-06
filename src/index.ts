@@ -71,12 +71,36 @@ export function createContext<T = any>(
   opts: ContextOptions = {},
 ): UseContext<T> {
   let currentInstance: T | undefined;
-  let isSingleton = false;
+
+  // Active call scopes. A call may temporarily override the singleton value,
+  // but removing its frame must reveal whatever was active before it instead
+  // of clearing the slot. Frames are compared by identity so concurrent calls
+  // using equal instances cannot unwind each other.
+  const frames: { instance: T }[] = [];
+
+  const _currentFrame = () => frames[frames.length - 1];
 
   const checkConflict = (instance: T | undefined) => {
-    if (currentInstance && currentInstance !== instance) {
+    const activeFrame = _currentFrame();
+    const activeInstance = activeFrame ? activeFrame.instance : currentInstance;
+    if (activeInstance && activeInstance !== instance) {
       throw new Error("Context conflict");
     }
+  };
+
+  const removeFrame = (frame: { instance: T }) => {
+    const index = frames.lastIndexOf(frame);
+    if (index !== -1) {
+      frames.splice(index, 1);
+    }
+  };
+
+  const restoreFrame = (frame: { instance: T }) => {
+    const index = frames.lastIndexOf(frame);
+    if (index !== -1) {
+      frames.splice(index, 1);
+    }
+    frames.push(frame);
   };
 
   // Async context support
@@ -113,7 +137,8 @@ export function createContext<T = any>(
         return _unwrapInstance(store);
       }
     }
-    return currentInstance;
+    const activeFrame = _currentFrame();
+    return activeFrame ? activeFrame.instance : currentInstance;
   };
 
   return {
@@ -132,39 +157,39 @@ export function createContext<T = any>(
         checkConflict(instance);
       }
       currentInstance = instance;
-      isSingleton = true;
     },
     unset: () => {
       currentInstance = undefined;
-      isSingleton = false;
     },
     call: (instance: T, callback) => {
       checkConflict(instance);
-      currentInstance = instance;
+      const frame = { instance };
+      frames.push(frame);
       try {
         return als ? als.run(_wrapInstance(instance), callback) : callback();
       } finally {
-        if (!isSingleton) {
-          currentInstance = undefined;
-        }
+        removeFrame(frame);
       }
     },
     async callAsync(instance: T, callback) {
-      currentInstance = instance;
+      const frame = { instance };
+      frames.push(frame);
       const onRestore: OnAsyncRestore = () => {
-        currentInstance = instance;
+        restoreFrame(frame);
       };
       const onLeave: OnAsyncLeave = () =>
-        currentInstance === instance ? onRestore : undefined;
+        _currentFrame() === frame ? onRestore : undefined;
       asyncHandlers.add(onLeave);
       try {
         const r = als ? als.run(_wrapInstance(instance), callback) : callback();
-        if (!isSingleton) {
-          currentInstance = undefined;
-        }
+        // The synchronous prefix is done. Pop this frame so calls that overlap
+        // with the pending promise see their own context. With the transform,
+        // each await re-activates this frame through `onRestore`.
+        removeFrame(frame);
         return await r;
       } finally {
         asyncHandlers.delete(onLeave);
+        removeFrame(frame);
       }
     },
   };

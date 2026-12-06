@@ -84,6 +84,67 @@ describe("Async context", () => {
     expect(result).toEqual(["A", "B", "C"]);
   });
 
+  it("restores context when the callback throws before the first await", async () => {
+    const context = createContext({
+      asyncContext: true,
+      AsyncLocalStorage,
+    });
+    const error = new Error("Invalid argument");
+
+    await expect(
+      context.callAsync("A", () => {
+        throw error;
+      }),
+    ).rejects.toBe(error);
+
+    expect(context.tryUse()).toBe(null);
+    expect(context.call("B", () => context.use())).toBe("B");
+  });
+
+  it("preserves a singleton when a call throws before the first await", async () => {
+    const context = createContext({
+      asyncContext: true,
+      AsyncLocalStorage,
+    });
+    const error = new Error("Invalid argument");
+
+    context.set("singleton");
+    await expect(
+      context.callAsync("temporary", () => {
+        throw error;
+      }),
+    ).rejects.toBe(error);
+
+    expect(context.use()).toBe("singleton");
+  });
+
+  it("does not unwind an overlapping call when one throws before the first await", async () => {
+    const context = createContext({
+      asyncContext: true,
+      AsyncLocalStorage,
+    });
+    const error = new Error("Invalid argument");
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    const pending = context.callAsync("pending", async () => {
+      await gate;
+      return context.use();
+    });
+
+    await expect(
+      context.callAsync("failing", () => {
+        throw error;
+      }),
+    ).rejects.toBe(error);
+
+    release();
+    expect(await pending).toBe("pending");
+    expect(context.tryUse()).toBe(null);
+  });
+
   it.runIf(typeof gc === "function")(
     "does not leak instances pinned by long-lived async resources",
     async () => {
